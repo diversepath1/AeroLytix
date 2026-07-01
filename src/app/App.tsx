@@ -1,7 +1,7 @@
 import "leaflet/dist/leaflet.css";
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import L from "leaflet";
-import { MapContainer, TileLayer, CircleMarker, Popup } from "react-leaflet";
+import { MapContainer, TileLayer, CircleMarker, Popup, Rectangle, Polygon } from "react-leaflet";
 import {
   LineChart,
   Line,
@@ -11,6 +11,7 @@ import {
   Tooltip,
   Legend,
   ResponsiveContainer,
+  ReferenceLine,
 } from "recharts";
 import {
   LayoutDashboard,
@@ -23,6 +24,11 @@ import {
   MapPin,
   TrendingUp,
   AlertTriangle,
+  Play,
+  Pause,
+  Grid3X3,
+  CloudFog,
+  SplitSquareHorizontal,
 } from "lucide-react";
 
 // Fix Leaflet default icon paths
@@ -90,6 +96,27 @@ const FIRE_EVENTS = [
   { name: "Kerala Hills", lat: 11.0, lng: 76.2, intensity: "low", frp: 28 },
 ];
 
+interface TimelineStep {
+  time: string;
+  pblh: number;
+  rh: number;
+  desc: string;
+  delhiPM: number;
+  delhiAOD: number;
+}
+
+const TIMELINE_STEPS: TimelineStep[] = [
+  { time: "08:00 AM", pblh: 82, rh: 90, desc: "Thermal inversion trap", delhiPM: 338, delhiAOD: 0.92 },
+  { time: "10:00 AM", pblh: 148, rh: 78, desc: "Morning mixing begins", delhiPM: 254, delhiAOD: 0.78 },
+  { time: "12:00 PM", pblh: 318, rh: 62, desc: "Boundary layer opening", delhiPM: 158, delhiAOD: 0.58 },
+  { time: "02:00 PM", pblh: 438, rh: 48, desc: "Afternoon dilution peak", delhiPM: 112, delhiAOD: 0.44 },
+  { time: "04:00 PM", pblh: 364, rh: 54, desc: "Residual layer transport", delhiPM: 146, delhiAOD: 0.52 },
+  { time: "06:00 PM", pblh: 126, rh: 82, desc: "Evening inversion rebuilds", delhiPM: 284, delhiAOD: 0.84 },
+  { time: "08:00 PM", pblh: 74, rh: 88, desc: "Nocturnal pollutant pooling", delhiPM: 362, delhiAOD: 0.96 },
+];
+
+type AQIStation = (typeof AQI_STATIONS)[number];
+
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const INDIA_HCHO = [3.2, 3.8, 4.5, 5.2, 5.8, 4.9, 3.8, 3.5, 4.2, 7.8, 9.1, 5.5];
 const STATE_HCHO: Record<string, number[]> = {
@@ -145,8 +172,88 @@ function getFireColor(intensity: string) {
   return m[intensity] ?? "#ff9800";
 }
 
+function clamp(value: number, min: number, max: number) {
+  return Math.min(max, Math.max(min, value));
+}
+
+function getStationTemporalValue(station: AQIStation, step: TimelineStep) {
+  const basePblh = 220;
+  const inversionBoost = basePblh / step.pblh;
+  const humidityBoost = 1 + (step.rh - 60) / 160;
+  const regionalFactor = 0.82 + ((Math.abs(station.lat * 17 + station.lng * 7) % 42) / 100);
+  const pm25 = Math.round(clamp(station.aqi * 0.74 * inversionBoost * humidityBoost * regionalFactor, 42, 430));
+  const predicted = Math.round(clamp(pm25 * (0.94 + ((station.lat + station.lng) % 7) / 100), 35, 440));
+  const model = Math.round(clamp(pm25 * (0.88 + step.delhiAOD / 5), 35, 440));
+  const aod = Number(clamp(step.delhiAOD * regionalFactor * (0.88 + station.aqi / 900), 0.18, 1.35).toFixed(2));
+
+  return {
+    ...station,
+    pm25,
+    predicted,
+    model,
+    aod,
+  };
+}
+
+function getFootprintCells(station: AQIStation, step: TimelineStep, splitSwath: boolean) {
+  const cellLat = 0.036;
+  const cellLng = 0.041;
+  const cells = [];
+
+  for (let row = -2; row <= 2; row += 1) {
+    for (let col = -2; col <= 2; col += 1) {
+      const distance = Math.sqrt(row * row + col * col);
+      const plume = Math.exp(-(distance * distance) / 3.1);
+      const westSide = col < 0;
+      const intensity = clamp(0.25 + plume * 0.75, 0, 1);
+      const aodColor = intensity > 0.68 ? "#ff9100" : intensity > 0.45 ? "#ffd93d" : "#00c9a7";
+      const pmColor = intensity > 0.68 ? "#b71c1c" : intensity > 0.45 ? "#aa00ff" : "#4d96ff";
+
+      cells.push({
+        key: `${row}-${col}`,
+        bounds: [
+          [station.lat + row * cellLat, station.lng + col * cellLng],
+          [station.lat + (row + 1) * cellLat, station.lng + (col + 1) * cellLng],
+        ] as [[number, number], [number, number]],
+        color: splitSwath ? (westSide ? aodColor : pmColor) : step.delhiAOD > 0.7 ? aodColor : pmColor,
+        fillOpacity: 0.15 + intensity * 0.42,
+      });
+    }
+  }
+
+  return cells;
+}
+
+function getTensorCells(step: TimelineStep) {
+  const cells = [];
+
+  for (let row = 0; row < 9; row += 1) {
+    for (let col = 0; col < 9; col += 1) {
+      const dx = col - 4;
+      const dy = row - 4;
+      const gaussian = Math.exp(-(dx * dx + dy * dy) / 9);
+      const humiditySignal = step.rh / 100;
+      const intensity = clamp(gaussian * 0.82 + humiditySignal * 0.18, 0, 1);
+      const color =
+        intensity > 0.78 ? "#b71c1c" : intensity > 0.58 ? "#ff5252" : intensity > 0.38 ? "#ff9100" : "#4d96ff";
+      cells.push({ key: `${row}-${col}`, intensity, color });
+    }
+  }
+
+  return cells;
+}
+
 const INDIA_CENTER: [number, number] = [22.5, 82.5];
 const DARK_TILE = "https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png";
+const CLOUD_MASK_POLYGON: [number, number][] = [
+  [31.3, 74.2],
+  [30.9, 78.4],
+  [29.6, 82.8],
+  [27.2, 83.6],
+  [26.1, 80.1],
+  [27.0, 75.8],
+  [29.0, 73.9],
+];
 
 // ─── SHARED TOKENS ───────────────────────────────────────────────────────────
 
@@ -536,7 +643,7 @@ const AQI_MODE_LABELS: Record<AQIMode, string> = {
   columnar: "COLUMNAR DATA",
 };
 
-function AQIMap() {
+function AQIMapLegacy() {
   const [mode, setMode] = useState<AQIMode>("actual");
 
   const getValue = (s: (typeof AQI_STATIONS)[0]) => {
@@ -819,6 +926,478 @@ function AQIMap() {
 }
 
 // ─── HCHO MAP ────────────────────────────────────────────────────────────────
+
+function AQIMap() {
+  const [mode, setMode] = useState<AQIMode>("actual");
+  const [timeStep, setTimeStep] = useState(0);
+  const [playing, setPlaying] = useState(false);
+  const [selectedStationName, setSelectedStationName] = useState("Delhi");
+  const [showFootprint, setShowFootprint] = useState(true);
+  const [showCloudMask, setShowCloudMask] = useState(false);
+  const [splitSwath, setSplitSwath] = useState(false);
+
+  const activeStep = TIMELINE_STEPS[timeStep];
+  const activeStations = useMemo(
+    () => AQI_STATIONS.map((station) => getStationTemporalValue(station, activeStep)),
+    [activeStep]
+  );
+  const selectedStation = activeStations.find((station) => station.name === selectedStationName) ?? activeStations[0];
+  const tensorCells = useMemo(() => getTensorCells(activeStep), [activeStep]);
+  const footprintCells = useMemo(
+    () => getFootprintCells(selectedStation, activeStep, splitSwath),
+    [selectedStation, activeStep, splitSwath]
+  );
+  const timelineChart = TIMELINE_STEPS.map((step) => ({
+    time: step.time.replace(":00 ", ""),
+    PM25: step.delhiPM,
+    PBLH: step.pblh,
+  }));
+
+  useEffect(() => {
+    if (!playing) return;
+
+    const timer = window.setInterval(() => {
+      setTimeStep((current) => (current + 1) % TIMELINE_STEPS.length);
+    }, 2000);
+
+    return () => window.clearInterval(timer);
+  }, [playing]);
+
+  const getValue = (station: (typeof activeStations)[number]) => {
+    if (mode === "predicted") return station.predicted;
+    if (mode === "model") return station.model;
+    if (mode === "columnar") return Math.round(station.aod * 260);
+    return station.pm25;
+  };
+
+  return (
+    <div className="flex-1 flex flex-col overflow-hidden">
+      <div
+        className="px-5 py-3.5 shrink-0 flex items-center justify-between gap-4"
+        style={{ borderBottom: "1px solid rgba(0,201,167,0.1)" }}
+      >
+        <div>
+          <h1
+            className="text-xl font-bold text-white"
+            style={{ fontFamily: "Rajdhani, sans-serif", letterSpacing: "0.02em" }}
+          >
+            Surface AQI Map
+          </h1>
+          <p className="text-xs mt-0.5" style={{ color: "#6b8caa" }}>
+            Satellite + Ground Station merged analysis - India
+          </p>
+        </div>
+        <div className="flex items-center gap-3">
+          <div
+            className="flex items-center gap-0.5 p-1 rounded-xl"
+            style={{ background: "rgba(255,255,255,0.04)", border: "1px solid rgba(255,255,255,0.07)" }}
+          >
+            {(["actual", "predicted", "model", "columnar"] as AQIMode[]).map((m) => (
+              <button
+                key={m}
+                onClick={() => setMode(m)}
+                className="px-3 py-1.5 rounded-lg text-xs transition-all duration-200 capitalize"
+                style={{
+                  background:
+                    mode === m
+                      ? "linear-gradient(135deg, rgba(0,201,167,0.25), rgba(8,145,178,0.18))"
+                      : "transparent",
+                  color: mode === m ? "#00c9a7" : "#6b8caa",
+                  border: mode === m ? "1px solid rgba(0,201,167,0.35)" : "1px solid transparent",
+                  fontFamily: "Rajdhani, sans-serif",
+                  fontWeight: 600,
+                  letterSpacing: "0.04em",
+                }}
+              >
+                {m.charAt(0).toUpperCase() + m.slice(1)}
+              </button>
+            ))}
+          </div>
+          <button
+            onClick={() => setPlaying((value) => !value)}
+            className="w-9 h-9 rounded-lg flex items-center justify-center transition-all duration-200"
+            style={{
+              background: playing ? "rgba(0,201,167,0.18)" : "rgba(255,255,255,0.04)",
+              color: playing ? "#00c9a7" : "#6b8caa",
+              border: playing ? "1px solid rgba(0,201,167,0.35)" : "1px solid rgba(255,255,255,0.07)",
+            }}
+            title={playing ? "Pause climate engine" : "Play climate engine"}
+          >
+            {playing ? <Pause size={15} /> : <Play size={15} />}
+          </button>
+        </div>
+      </div>
+
+      <div
+        className="px-5 py-3 shrink-0 flex items-center gap-4"
+        style={{ borderBottom: "1px solid rgba(0,201,167,0.08)", background: "rgba(5,9,20,0.55)" }}
+      >
+        <div className="min-w-28">
+          <div className="text-xs font-bold" style={{ color: "#00c9a7", fontFamily: "JetBrains Mono, monospace" }}>
+            {activeStep.time}
+          </div>
+          <div className="text-xs" style={{ color: "#6b8caa" }}>
+            {activeStep.desc}
+          </div>
+        </div>
+        <input
+          type="range"
+          min={0}
+          max={TIMELINE_STEPS.length - 1}
+          step={1}
+          value={timeStep}
+          onChange={(event) => setTimeStep(Number(event.target.value))}
+          className="flex-1 accent-[#00c9a7]"
+        />
+        <div className="grid grid-cols-3 gap-2 text-center">
+          {[
+            { label: "PBLH", value: `${activeStep.pblh}m`, color: "#00c9a7" },
+            { label: "RH", value: `${activeStep.rh}%`, color: "#4d96ff" },
+            { label: "Delhi PM2.5", value: activeStep.delhiPM, color: getAQIColor(activeStep.delhiPM) },
+          ].map((item) => (
+            <div
+              key={item.label}
+              className="rounded-lg px-3 py-1.5"
+              style={{ background: "rgba(255,255,255,0.04)", border: "1px solid rgba(255,255,255,0.07)" }}
+            >
+              <div className="text-xs" style={{ color: "#6b8caa" }}>
+                {item.label}
+              </div>
+              <div className="text-sm font-bold" style={{ color: item.color, fontFamily: "JetBrains Mono, monospace" }}>
+                {item.value}
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      <div className="flex flex-1 overflow-hidden">
+        <div className="flex-1 relative">
+          <MapContainer center={INDIA_CENTER} zoom={5} style={{ width: "100%", height: "100%" }}>
+            <TileLayer url={DARK_TILE} attribution="&copy; CARTO" />
+
+            {showFootprint &&
+              footprintCells.map((cell) => (
+                <Rectangle
+                  key={cell.key}
+                  bounds={cell.bounds}
+                  pathOptions={{
+                    color: cell.color,
+                    fillColor: cell.color,
+                    fillOpacity: cell.fillOpacity,
+                    opacity: 0.65,
+                    weight: 1,
+                  }}
+                />
+              ))}
+
+            {showCloudMask && (
+              <Polygon
+                positions={CLOUD_MASK_POLYGON}
+                pathOptions={{
+                  color: "#c8daf0",
+                  fillColor: "#9aa7b8",
+                  fillOpacity: 0.22,
+                  opacity: 0.55,
+                  dashArray: "6 6",
+                  weight: 1.5,
+                }}
+              >
+                <Popup>
+                  <div style={{ fontFamily: "Inter, sans-serif", padding: "10px 12px", maxWidth: 230 }}>
+                    <div style={{ color: "#fff", fontWeight: 700, marginBottom: 6 }}>Cloud Mask / Fog Occlusion</div>
+                    <div style={{ color: "#6b8caa", fontSize: 12, lineHeight: 1.45 }}>
+                      Optical satellite path obscured. The LSTM temporal model reconstructs this surface PM2.5 field
+                      from historical cycles and nearby CPCB stations.
+                    </div>
+                  </div>
+                </Popup>
+              </Polygon>
+            )}
+
+            {activeStations.map((station) => {
+              const val = getValue(station);
+              const color = getAQIColor(val);
+              const isSelected = station.name === selectedStation.name;
+
+              return (
+                <CircleMarker
+                  key={station.name}
+                  center={[station.lat, station.lng]}
+                  radius={Math.max(isSelected ? 11 : 7, val / 30)}
+                  pathOptions={{
+                    fillColor: color,
+                    fillOpacity: 0.82,
+                    color: isSelected ? "#00c9a7" : "#ffffff",
+                    weight: isSelected ? 3 : 1.5,
+                    opacity: 0.65,
+                  }}
+                  eventHandlers={{ click: () => setSelectedStationName(station.name) }}
+                >
+                  <Popup>
+                    <div style={{ fontFamily: "Inter, sans-serif", padding: "12px 16px", minWidth: 190 }}>
+                      <div
+                        style={{
+                          fontFamily: "Rajdhani, sans-serif",
+                          fontWeight: 700,
+                          fontSize: 15,
+                          color: "#fff",
+                          marginBottom: 8,
+                        }}
+                      >
+                        {station.name}
+                      </div>
+                      {[
+                        { label: "Dynamic PM2.5", val: station.pm25, color: getAQIColor(station.pm25) },
+                        { label: "ML Predicted", val: station.predicted, color: "#4d96ff" },
+                        { label: "Sat. Model", val: station.model, color: "#c77dff" },
+                        { label: "AOD 9x9", val: station.aod, color: "#ff9100" },
+                      ].map(({ label, val: v, color: c }) => (
+                        <div
+                          key={label}
+                          style={{
+                            display: "flex",
+                            justifyContent: "space-between",
+                            fontSize: 12,
+                            marginBottom: 4,
+                            color: "#c8daf0",
+                          }}
+                        >
+                          <span style={{ color: "#6b8caa" }}>{label}</span>
+                          <span style={{ color: c, fontWeight: 700, fontFamily: "JetBrains Mono, monospace" }}>
+                            {v}
+                          </span>
+                        </div>
+                      ))}
+                      <div
+                        style={{
+                          marginTop: 8,
+                          textAlign: "center",
+                          fontSize: 11,
+                          color,
+                          fontWeight: 700,
+                          padding: "4px 0",
+                          borderRadius: 6,
+                          background: `${color}1a`,
+                          border: `1px solid ${color}40`,
+                        }}
+                      >
+                        {getAQICategory(station.pm25)}
+                      </div>
+                    </div>
+                  </Popup>
+                </CircleMarker>
+              );
+            })}
+          </MapContainer>
+
+          {splitSwath && (
+            <div className="absolute inset-y-0 left-1/2 z-[999] pointer-events-none" style={{ width: 2, background: "#00c9a7" }}>
+              <div
+                className="absolute top-4 -translate-x-1/2 px-3 py-1 rounded-lg text-xs font-bold whitespace-nowrap"
+                style={{ ...mapPanel, color: "#00c9a7", border: "1px solid rgba(0,201,167,0.25)" }}
+              >
+                WEST: RAW AOD | EAST: CALIBRATED PM2.5
+              </div>
+            </div>
+          )}
+
+          <div
+            className="absolute bottom-5 left-4 z-[1000] rounded-xl p-3.5"
+            style={{ ...mapPanel, border: "1px solid rgba(0,201,167,0.2)", borderRadius: "0.75rem" }}
+          >
+            <div
+              className="text-xs font-bold mb-2.5"
+              style={{ color: "#00c9a7", fontFamily: "Rajdhani, sans-serif", letterSpacing: "0.08em" }}
+            >
+              AQI LEGEND
+            </div>
+            {[
+              { cat: "Good", range: "0-50", color: "#00e676" },
+              { cat: "Moderate", range: "51-100", color: "#ffe57f" },
+              { cat: "USG", range: "101-150", color: "#ff9100" },
+              { cat: "Unhealthy", range: "151-200", color: "#ff5252" },
+              { cat: "Very Unhealthy", range: "201-300", color: "#aa00ff" },
+              { cat: "Hazardous", range: "301+", color: "#b71c1c" },
+            ].map(({ cat, range, color }) => (
+              <div key={cat} className="flex items-center gap-2 mb-1.5 last:mb-0 text-xs">
+                <div className="w-2.5 h-2.5 rounded-full shrink-0" style={{ background: color }} />
+                <span style={{ color: "#c8daf0", minWidth: 98 }}>{cat}</span>
+                <span style={{ color: "#6b8caa", fontFamily: "JetBrains Mono, monospace" }}>{range}</span>
+              </div>
+            ))}
+          </div>
+
+          <div
+            className="absolute top-4 right-4 z-[1000] px-3 py-1.5 rounded-lg"
+            style={{ ...mapPanel, border: "1px solid rgba(0,201,167,0.2)", borderRadius: "0.5rem" }}
+          >
+            <span className="text-xs font-bold" style={{ fontFamily: "Rajdhani, sans-serif", color: "#00c9a7", letterSpacing: "0.1em" }}>
+              {AQI_MODE_LABELS[mode]}
+            </span>
+          </div>
+
+          <div
+            className="absolute top-14 right-4 z-[1000] rounded-xl p-2 space-y-1"
+            style={{ ...mapPanel, border: "1px solid rgba(0,201,167,0.2)" }}
+          >
+            {[
+              { label: "Show Satellite Footprint Grid", active: showFootprint, onClick: () => setShowFootprint((v) => !v), icon: Grid3X3 },
+              { label: "Show Simulated Cloud Mask", active: showCloudMask, onClick: () => setShowCloudMask((v) => !v), icon: CloudFog },
+              { label: "Split Swath", active: splitSwath, onClick: () => setSplitSwath((v) => !v), icon: SplitSquareHorizontal },
+            ].map(({ label, active, onClick, icon: Icon }) => (
+              <button
+                key={label}
+                onClick={onClick}
+                className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-xs transition-all duration-200"
+                style={{
+                  background: active ? "rgba(0,201,167,0.14)" : "transparent",
+                  color: active ? "#00c9a7" : "#6b8caa",
+                  border: active ? "1px solid rgba(0,201,167,0.28)" : "1px solid transparent",
+                }}
+              >
+                <Icon size={13} />
+                <span>{label}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div
+          className="w-[26rem] shrink-0 flex flex-col overflow-hidden"
+          style={{ background: "rgba(5,9,20,0.92)", borderLeft: "1px solid rgba(0,201,167,0.1)" }}
+        >
+          <div className="p-4 shrink-0" style={{ borderBottom: "1px solid rgba(0,201,167,0.1)" }}>
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <h3
+                  className="text-sm font-bold"
+                  style={{ fontFamily: "Rajdhani, sans-serif", color: "#00c9a7", letterSpacing: "0.06em" }}
+                >
+                  ML Feature Tensor Inspector
+                </h3>
+                <p className="text-xs mt-0.5" style={{ color: "#6b8caa" }}>
+                  Selected CPCB station: {selectedStation.name}
+                </p>
+              </div>
+              <div
+                className="text-xs px-2 py-1 rounded-md shrink-0"
+                style={{ background: `${getAQIColor(selectedStation.pm25)}18`, color: getAQIColor(selectedStation.pm25) }}
+              >
+                {selectedStation.pm25} PM2.5
+              </div>
+            </div>
+          </div>
+
+          <div className="flex-1 overflow-y-auto p-4 space-y-4">
+            <div className="grid grid-cols-9 gap-1">
+              {tensorCells.map((cell) => (
+                <div
+                  key={cell.key}
+                  className="aspect-square rounded-[3px]"
+                  style={{
+                    background: cell.color,
+                    opacity: 0.28 + cell.intensity * 0.72,
+                    boxShadow: cell.intensity > 0.72 ? `0 0 12px ${cell.color}70` : undefined,
+                  }}
+                />
+              ))}
+            </div>
+
+            <div className="rounded-xl p-3" style={glassAccent}>
+              <div className="text-xs mb-2" style={{ color: "#6b8caa" }}>
+                Calibration equation
+              </div>
+              <div className="text-sm font-bold leading-relaxed" style={{ color: "#c8daf0", fontFamily: "JetBrains Mono, monospace" }}>
+                PM2.5 proportional to (AOD_9x9 x f(RH)) / PBLH
+              </div>
+              <div className="grid grid-cols-3 gap-2 mt-3 text-center">
+                {[
+                  { label: "AOD", value: selectedStation.aod, color: "#ff9100" },
+                  { label: "f(RH)", value: `${activeStep.rh}%`, color: "#4d96ff" },
+                  { label: "PBLH", value: `${activeStep.pblh}m`, color: "#00c9a7" },
+                ].map((item) => (
+                  <div key={item.label}>
+                    <div className="text-xs" style={{ color: "#6b8caa" }}>
+                      {item.label}
+                    </div>
+                    <div className="text-sm font-bold" style={{ color: item.color, fontFamily: "JetBrains Mono, monospace" }}>
+                      {item.value}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div className="rounded-xl p-3" style={glass}>
+              <div className="flex items-center justify-between mb-2">
+                <span className="text-xs font-bold" style={{ color: "#00c9a7", fontFamily: "Rajdhani, sans-serif", letterSpacing: "0.08em" }}>
+                  TEMPORAL FOCUS
+                </span>
+                <span className="text-xs" style={{ color: "#6b8caa", fontFamily: "JetBrains Mono, monospace" }}>
+                  {activeStep.time}
+                </span>
+              </div>
+              <div style={{ height: 180 }}>
+                <ResponsiveContainer width="100%" height="100%">
+                  <LineChart data={timelineChart} margin={{ top: 8, right: 8, left: -18, bottom: 0 }}>
+                    <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.05)" />
+                    <XAxis dataKey="time" tick={{ fill: "#6b8caa", fontSize: 10 }} tickLine={false} />
+                    <YAxis tick={{ fill: "#6b8caa", fontSize: 10 }} tickLine={false} axisLine={false} />
+                    <Tooltip
+                      contentStyle={{
+                        background: "#08111f",
+                        border: "1px solid rgba(0,201,167,0.25)",
+                        borderRadius: 10,
+                        fontSize: 12,
+                      }}
+                    />
+                    <ReferenceLine x={timelineChart[timeStep].time} stroke="#00c9a7" strokeWidth={2} />
+                    <Line type="monotone" dataKey="PM25" stroke="#ff5252" strokeWidth={2.3} dot={{ r: 2.5 }} />
+                    <Line type="monotone" dataKey="PBLH" stroke="#4d96ff" strokeWidth={1.8} dot={false} />
+                  </LineChart>
+                </ResponsiveContainer>
+              </div>
+            </div>
+
+            {mode === "columnar" && (
+              <div className="space-y-2">
+                {[...activeStations]
+                  .sort((a, b) => b.pm25 - a.pm25)
+                  .map((station) => (
+                    <button
+                      key={station.name}
+                      onClick={() => setSelectedStationName(station.name)}
+                      className="w-full rounded-xl p-3 text-left"
+                      style={{
+                        background: station.name === selectedStation.name ? "rgba(0,201,167,0.08)" : "rgba(255,255,255,0.03)",
+                        border:
+                          station.name === selectedStation.name
+                            ? "1px solid rgba(0,201,167,0.22)"
+                            : "1px solid rgba(255,255,255,0.06)",
+                      }}
+                    >
+                      <div className="flex items-center justify-between">
+                        <span className="text-sm font-semibold" style={{ color: "#c8daf0", fontFamily: "Rajdhani, sans-serif" }}>
+                          {station.name}
+                        </span>
+                        <span className="text-xs font-bold" style={{ color: getAQIColor(station.pm25), fontFamily: "JetBrains Mono, monospace" }}>
+                          {station.pm25}
+                        </span>
+                      </div>
+                      <div className="text-xs mt-1" style={{ color: "#6b8caa" }}>
+                        AOD {station.aod} / {getAQICategory(station.pm25)}
+                      </div>
+                    </button>
+                  ))}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
 
 function HCHOMap() {
   const [selected, setSelected] = useState<(typeof HCHO_HOTSPOTS)[0] | null>(null);
